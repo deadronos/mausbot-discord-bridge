@@ -4,3 +4,5 @@ threads.json
 secrets.env
 LOCAL-SETUP.md
 *.log
+
+docs/lance-runbook.md
