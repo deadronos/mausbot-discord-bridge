@@ -116,10 +116,45 @@ test('never echoes secrets in any result', async () => {
   }
 });
 
-test('reports busy thread without claiming delivery', async () => {
-  const d = depsFor({ error: 'busy' });
+test('waits and retries when another input holds the MausBot thread', async () => {
+  let t = 0;
+  const modes = [];
+  const busyCfg = { mausbot: { ...cfg.mausbot, timeoutMs: 30_000, busyRetryMs: 1000 } };
+  const d = depsFor((_c, req, call) => {
+    modes.push(req.mode);
+    return call === 1
+      ? { error: 'busy' }
+      : { delivery: 'accepted', requestId: 'r1', reply: { type: 'text', content: 'after wait' } };
+  }, { now: () => t, sleep: async (ms) => { t += ms; } });
+  const result = await thinkMausbot(busyCfg, payload, d);
+  assert.equal(d.calls, 2);
+  assert.deepEqual(modes, ['send', 'send']);
+  assert.equal(result.text, 'after wait');
+  assert.equal(t, 1000);
+});
+
+test('reports a thread that stays busy without claiming delivery', async () => {
+  let t = 0;
+  const busyCfg = { mausbot: { ...cfg.mausbot, timeoutMs: 3000, busyRetryMs: 1000 } };
+  const d = depsFor({ error: 'busy' }, { now: () => t, sleep: async (ms) => { t += ms; } });
+  const result = await thinkMausbot(busyCfg, payload, d);
+  assert.equal(d.calls, 3);
+  assert.match(result.text, /stayed busy/i);
+  assert.match(result.text, /not sent/i);
+  assert.equal(result.pending, undefined);
+});
+
+test('a busy poll after acceptance never resends', async () => {
+  let t = 0;
+  const modes = [];
+  const d = depsFor((_c, req, call) => {
+    modes.push(req.mode);
+    return call === 1
+      ? { delivery: 'accepted', requestId: 'r1', reply: null }
+      : { error: 'busy' };
+  }, { now: () => t, sleep: async (ms) => { t += ms; } });
   const result = await thinkMausbot(cfg, payload, d);
-  assert.equal(d.calls, 1);
+  assert.deepEqual(modes, ['send', 'poll']);
   assert.match(result.text, /busy/i);
 });
 

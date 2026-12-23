@@ -31,12 +31,13 @@ export async function thinkMausbot(cfg, payload, deps = {}) {
   const pollMs = cfgBot.pollMs || 2_000;
   let requestId;
   let first = true;
+  let lastBusy = false;
 
   while (now() < deadline) {
-    const req = first
+    const sending = first;
+    const req = sending
       ? { mode: 'send', threadKey, text: payload.text, payload }
       : { mode: 'poll', threadKey, requestId };
-    first = false;
 
     let res;
     try {
@@ -57,8 +58,20 @@ export async function thinkMausbot(cfg, payload, deps = {}) {
       return notice('MausBot did not answer in time. Check MausBot before trying again; the bridge will not resend.');
     }
     if (res?.error === 'busy') {
-      return notice('MausBot is still busy on this thread. Wait for the current turn to finish before sending again.');
+      if (!sending) {
+        return notice('MausBot is still busy on this thread. Wait for the current turn to finish before sending again.');
+      }
+      // Another input (the app, Telegram, another API client) may be running a
+      // turn on this same MausBot thread. The thread is busy, not the message
+      // rejected: wait, then retry the send while our overall deadline allows.
+      lastBusy = true;
+      const remaining = deadline - now();
+      if (remaining <= 0) break;
+      const retryMs = Math.max(1000, cfgBot.busyRetryMs || 7000);
+      await sleep(Math.min(retryMs, remaining));
+      continue;
     }
+    lastBusy = false;
     if (res?.error === 'rate_limited') {
       return notice('MausBot is rate limiting requests. Try again shortly.');
     }
@@ -74,6 +87,9 @@ export async function thinkMausbot(cfg, payload, deps = {}) {
     if (res?.delivery !== 'accepted') {
       return notice('MausBot delivery is unconfirmed. Check MausBot before sending again; the bridge will not retry.');
     }
+
+    // Only now is it safe to stop sending: the message was accepted exactly once.
+    first = false;
 
     if (typeof res.requestId === 'string' && res.requestId) {
       if (requestId && requestId !== res.requestId) {
@@ -94,6 +110,9 @@ export async function thinkMausbot(cfg, payload, deps = {}) {
   }
 
   if (!requestId) {
+    if (lastBusy) {
+      return notice('MausBot stayed busy on this thread while the bridge waited. The message was not sent; try again shortly.');
+    }
     return notice('MausBot accepted the message, but the bridge could not read its reply. Check MausBot; do not resend.');
   }
   // The turn may still finish after the bridge deadline. Hand the thread id to

@@ -18,12 +18,34 @@ function setup(overrides={}, hookOverrides={}) {
  return {calls,replies,pending,get typingStopped(){return typingStopped;},raw:(m)=>handlers.msg(m),send: (author='human',content='<@self> hello',messageId)=>handlers.msg({id:messageId||String(++id),guild:{id:'g'},author:{id:author,tag:author,bot:author==='peer'},content,mentions:{users:new Set(content.includes('<@self>')?['self']:[])},channel:{id:'c',sendTyping:async()=>{},send:async o=>replies.push(o)},reply:async o=>replies.push(o)})};
 }
 const tick=()=>new Promise(r=>setImmediate(r));
-test('ignored/self/busy/duplicate messages cannot release another request slot',async()=>{
- const s=setup(); const first=s.send('human','<@self> first','first');await tick();
- await s.send('stranger');await s.send('self');await s.send('human','<@self> first','first');await s.send('human','<@self> second','second');
- assert.equal(s.calls.length,1);assert.match(s.replies[0].content,/not sent/);
- s.pending[0].resolve({text:'done',handoff:false});await first;
- const second=s.send('human','<@self> second','second');await tick();assert.equal(s.calls.length,2);s.pending[1].resolve({text:'done',handoff:false});await second;
+test('ignored/self/duplicate messages do not disturb the queue; a waiting message runs next',async()=>{
+ const s=setup();
+ s.send('human','<@self> first','first');await tick();
+ s.send('stranger');s.send('self');s.send('human','<@self> first','first');s.send('human','<@self> second','second');await tick();
+ assert.equal(s.calls.length,1);
+ assert.equal(s.calls[0].text,'first');
+ assert.equal(s.replies.some(r=>/not sent/.test(r.content)),false);
+ s.pending[0].resolve({text:'done',handoff:false});await tick();await tick();
+ assert.equal(s.calls.length,2);
+ assert.equal(s.calls[1].text,'second');
+ s.pending[1].resolve({text:'done2',handoff:false});await tick();
+ assert.deepEqual(s.replies.map(r=>r.content),['done','done2']);
+});
+test('per-channel queue runs waiting messages in FIFO order',async()=>{
+ const s=setup();
+ s.send('human','<@self> one','q1');await tick();
+ assert.equal(s.calls.length,1);
+ s.send('human','<@self> two','q2');
+ s.send('human','<@self> three','q3');
+ await tick();
+ assert.equal(s.calls.length,1);
+ s.pending[0].resolve({text:'r1',handoff:false});await tick();await tick();
+ assert.equal(s.calls.length,2);
+ assert.equal(s.calls[1].text,'two');
+ s.pending[1].resolve({text:'r2',handoff:false});await tick();await tick();
+ assert.equal(s.calls.length,3);
+ assert.equal(s.calls[2].text,'three');
+ s.pending[2].resolve({text:'r3',handoff:false});await tick();
 });
 test('preserves multiline input and suppresses gbot peer pings',async()=>{
  const s=setup();const p=s.send('human','<@self> ```py\n  code\n```');await tick();assert.equal(s.calls[0].text,'```py\n  code\n```');
@@ -165,26 +187,29 @@ test('accepts real discord.js v14 DMChannel shape and fetches partial DM channel
   await p;
 });
 
-test('late-reply watcher holds the channel inflight slot until onFinish runs', async () => {
+test('late-reply watcher queues later messages and releases the slot on finish', async () => {
   let finishWatcher;
   const s = setup({}, {
     watchLateReply: (_cfg, ctx) => { finishWatcher = ctx.onFinish; return true; },
   });
-  const first = s.send('human', '<@self> slow task', 'm1');
+  s.send('human', '<@self> slow task', 'm1');
   await tick();
   s.pending[0].resolve({ text: 'Still working', handoff: false, pending: true, requestId: 't1', threadKey: 'chan-c' });
-  await first;
+  await tick(); await tick();
+  assert.equal(typeof finishWatcher, 'function');
 
-  // Channel must still be busy while watcher is active.
-  await s.send('human', '<@self> another', 'm2');
-  assert.equal(s.calls.length, 1);
-  assert.match(s.replies[s.replies.length - 1].content, /not sent/);
-
-  // Once watcher finishes, the slot is released.
-  finishWatcher();
-  const second = s.send('human', '<@self> next', 'm3');
+  // While the watcher is active, the next message waits in the queue.
+  s.send('human', '<@self> queued answer', 'm2');
   await tick();
+  assert.equal(s.calls.length, 1);
+  assert.equal(s.replies.some((r) => /not sent/.test(r.content)), false);
+
+  // Finishing the watcher releases the queue and the waiting message runs.
+  finishWatcher();
+  await tick(); await tick();
   assert.equal(s.calls.length, 2);
+  assert.equal(s.calls[1].text, 'queued answer');
   s.pending[1].resolve({ text: 'done', handoff: false });
-  await second;
+  await tick();
+  assert.match(s.replies[s.replies.length - 1].content, /done/);
 });

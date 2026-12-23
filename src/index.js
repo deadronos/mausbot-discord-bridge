@@ -45,7 +45,7 @@ function log(level, msg, extra) {
 }
 
 const seen = new Map(); // messageId -> expiresAt
-const inflight = new Map(); // channelId -> count
+const channelQueues = new Map(); // channelId -> { queue: Function[] }
 
 function pruneSeen(now = Date.now()) {
   for (const [id, exp] of seen) {
@@ -58,6 +58,38 @@ function alreadyHandled(messageId) {
   if (seen.has(messageId)) return true;
   seen.set(messageId, Date.now() + cfg.dedupeTtlSeconds * 1000);
   return false;
+}
+
+/** One FIFO per Discord channel; only the head job runs at a time. */
+function enqueueChannel(channelId, job) {
+  let state = channelQueues.get(channelId);
+  if (!state) {
+    state = { queue: [] };
+    channelQueues.set(channelId, state);
+  }
+  state.queue.push(job);
+  if (state.queue.length > 1) {
+    log('info', 'message queued', { channelId, queued: state.queue.length - 1 });
+    return;
+  }
+  drainChannel(channelId);
+}
+
+function drainChannel(channelId) {
+  const state = channelQueues.get(channelId);
+  if (!state || !state.queue.length) return;
+  const job = state.queue[0];
+  Promise.resolve()
+    .then(job)
+    .catch((err) => log('error', 'queued message failed', { channelId, type: err?.name || 'Error' }))
+    .finally(() => {
+      state.queue.shift();
+      if (state.queue.length) {
+        drainChannel(channelId);
+      } else {
+        channelQueues.delete(channelId);
+      }
+    });
 }
 
 function mentionsBot(message, clientUser) {
@@ -140,8 +172,120 @@ client.on(Events.ShardError, (err, id) => log('error', 'shard error', { shard: i
 client.on(Events.Error, (err) => log('error', 'client error', { err: String(err?.message || err) }));
 client.on(Events.Warn, (msg) => log('warn', 'client warn', { msg: String(msg) }));
 
+async function runChannelMessage(message, isDM) {
+  try {
+    const text = stripBotMention(message.content || '', client.user.id);
+
+    // Multimodal: download image attachments to a shared folder and reference
+    // them by path so the downstream brain can open the file directly.
+    const imageAttachments = Array.from(message.attachments?.values?.() || []).filter((att) => {
+      const ct = String(att?.contentType || '').toLowerCase();
+      const name = String(att?.name || '').toLowerCase();
+      return ct.startsWith('image/') || /\.(png|jpe?g|gif|webp|bmp)$/i.test(name);
+    });
+
+    const attachmentLines = [];
+    if (imageAttachments.length) {
+      const env = (typeof process !== 'undefined' && process.env) ? process.env : {};
+      const dir = env.DISCORD_ATTACHMENT_DIR || '/Users/openclaw/.openmausbot/workspaces/98787703-37f6-4788-aa5f-bc1b0af49b80/discord-attachments';
+      let fsMod = null;
+      let pathMod = null;
+      try {
+        fsMod = await import('node:fs');
+        pathMod = await import('node:path');
+      } catch {
+        fsMod = null;
+      }
+      if (fsMod && pathMod) {
+        try { fsMod.mkdirSync(dir, { recursive: true }); } catch {}
+        for (const att of imageAttachments) {
+          if (att?.size && att.size > 10 * 1024 * 1024) {
+            log('warn', 'attachment too large; skipped', { id: att.id, size: att.size });
+            continue;
+          }
+          try {
+            const res = await fetch(att.url || att.proxyURL);
+            if (!res || !res.ok) throw new Error(`HTTP ${res?.status || 'unknown'}`);
+            const buf = Buffer.from(await res.arrayBuffer());
+            const safeName = `${Date.now()}-${String(att.id || 'file')}-${String(att.name || 'image').replace(/[^A-Za-z0-9._-]/g, '_')}`;
+            const filePath = pathMod.join(dir, safeName);
+            fsMod.writeFileSync(filePath, buf);
+            attachmentLines.push(`[Image: ${filePath}]`);
+          } catch (err) {
+            log('warn', 'attachment download failed', { id: att?.id, err: String(err?.message || err) });
+          }
+        }
+      }
+    }
+
+    const combinedText = [text, ...attachmentLines].filter(Boolean).join('\n');
+    if (!combinedText) return;
+
+    log('info', 'wake', {
+      author: message.author.id,
+      bot: message.author.bot,
+      dm: isDM,
+      messageId: message.id,
+    });
+
+    await message.channel.sendTyping().catch(() => {});
+    // Discord's typing state expires in a few seconds. Keep refreshing it while
+    // the brain runs so a long turn is visibly "still working", not a timeout.
+    const stopTyping = startTypingPulse(message.channel, cfg.typingPulseMs);
+    let result;
+    try {
+      result = await think(cfg, {
+        text: combinedText,
+        authorId: message.author.id,
+        authorTag: message.author.tag,
+        isBot: Boolean(message.author.bot),
+        channelId: message.channel.id,
+        guildId: isDM ? null : message.guild.id,
+        isDM,
+        messageId: message.id,
+      });
+    } finally {
+      stopTyping();
+    }
+
+    if (result.silent) {
+      // Async webhook brain: acknowledge with a reaction; the agent replies later.
+      await message.react('👀').catch(() => {});
+      return;
+    }
+
+    const reply = formatReplyText(result, cfg);
+    await sendSplitReply(message, reply, result.handoff !== false);
+
+    if (result.pending) {
+      // Keep this channel's queue slot until the late reply is finally posted,
+      // so the next queued message cannot POST concurrently to the same thread.
+      await new Promise((resolve) => {
+        const watching = watchLateReply(cfg, {
+          threadKey: result.threadKey,
+          requestId: result.requestId,
+          format: (content) => formatReplyText({ text: content, handoff: false }, cfg),
+          send: (text) => sendSplitReply(message, text, false),
+          log,
+          onFinish: resolve,
+        });
+        if (!watching) resolve();
+      });
+    }
+  } catch (err) {
+    log('error', 'handler failed', { messageId: message.id, type: err?.name || 'Error' });
+    try {
+      await message.reply({
+        content: 'The bridge could not finish this reply. Check the bridge host and MausBot conversation before resending.',
+        allowedMentions: { parse: [], repliedUser: false },
+      });
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
 client.on(Events.MessageCreate, async (message) => {
-  let acquiredChannel;
   try {
     // Ignore self always
     if (message.author.id === client.user.id) return;
@@ -191,81 +335,8 @@ client.on(Events.MessageCreate, async (message) => {
     }
 
     const channelId = message.channel.id;
-    const current = inflight.get(channelId) || 0;
-    if (current >= cfg.maxInflightPerChannel) {
-      log('warn', 'channel busy; drop', { channelId });
-      if (!message.author.bot) {
-        await message.reply({ content: 'The bridge is waiting for a reply. This message was not sent; try again when it finishes.', allowedMentions: { parse: [], repliedUser: false } });
-      }
-      return;
-    }
     alreadyHandled(message.id);
-    inflight.set(channelId, current + 1);
-    acquiredChannel = channelId;
-
-    const text = stripBotMention(message.content || '', client.user.id);
-    if (!text) {
-      return;
-    }
-
-    log('info', 'wake', {
-      author: message.author.id,
-      bot: message.author.bot,
-      dm: isDM,
-      messageId: message.id,
-    });
-
-    await message.channel.sendTyping().catch(() => {});
-    // Discord's typing state expires in a few seconds. Keep refreshing it while
-    // the brain runs so a long turn is visibly "still working", not a timeout.
-    const stopTyping = startTypingPulse(message.channel, cfg.typingPulseMs);
-    let result;
-    try {
-      result = await think(cfg, {
-        text,
-        authorId: message.author.id,
-        authorTag: message.author.tag,
-        isBot: Boolean(message.author.bot),
-        channelId: message.channel.id,
-        guildId: isDM ? null : message.guild.id,
-        isDM,
-        messageId: message.id,
-      });
-    } finally {
-      stopTyping();
-    }
-
-    if (result.silent) {
-      // Async webhook brain: acknowledge with a reaction; the agent replies later.
-      await message.react('👀').catch(() => {});
-      return;
-    }
-
-    const reply = formatReplyText(result, cfg);
-
-    await sendSplitReply(message, reply, result.handoff !== false);
-
-    if (result.pending) {
-      const heldChannel = acquiredChannel;
-      const releaseSlot = () => {
-        if (!heldChannel) return;
-        const n = inflight.get(heldChannel) || 1;
-        inflight.set(heldChannel, Math.max(0, n - 1));
-      };
-      const watching = watchLateReply(cfg, {
-        threadKey: result.threadKey,
-        requestId: result.requestId,
-        format: (content) => formatReplyText({ text: content, handoff: false }, cfg),
-        send: (text) => sendSplitReply(message, text, false),
-        log,
-        onFinish: releaseSlot,
-      });
-      if (watching) {
-        // Keep the channel busy until the background watcher finishes so a new
-        // message cannot POST concurrently to the same MausBot thread.
-        acquiredChannel = null;
-      }
-    }
+    enqueueChannel(channelId, () => runChannelMessage(message, isDM));
   } catch (err) {
     log('error', 'handler failed', { messageId: message.id, type: err?.name || 'Error' });
     try {
@@ -275,12 +346,6 @@ client.on(Events.MessageCreate, async (message) => {
       });
     } catch {
       /* ignore */
-    }
-  } finally {
-    const channelId = acquiredChannel;
-    if (channelId) {
-      const n = inflight.get(channelId) || 1;
-      inflight.set(channelId, Math.max(0, n - 1));
     }
   }
 });
